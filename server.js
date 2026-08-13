@@ -12,12 +12,12 @@
  *   模型表: GET  /go/api/workspaces/model-list   (含 provider/name/status/success_rate/price)
  *   切模型: POST /go/api/apps/config
  *           {"model":{"provider","name","completion_params"},"app_id"}
- *   对话:   POST /console/api/installed-apps/{app_id}/chat-messages
- *           {"response_mode":"streaming","conversation_id":"","query","inputs":{},"parent_message_id":null}
+ *   对话:   POST /go/api/apps/chat-messages
+ *           {"app_id","response_mode":"streaming","query","inputs":{}}
  *           响应 SSE: data: {"event":"message","answer":"<增量>"...}
  *                     event: ping (心跳，忽略)
  *                     data: {"event":"error","message":...}
- *   停止:   POST /console/api/installed-apps/{app_id}/chat-messages/{task_id}/stop
+ *   停止:   POST /go/api/apps/chat-stop  {"task_id"}
  *   积分:   GET  /go/api/account/point
  */
 
@@ -363,13 +363,12 @@ function maybeStripReasoning(text) {
 // ---------- 调上游对话 ----------
 async function upstreamChat(query, { signal } = {}) {
   const body = {
+    app_id: APP_ID,
     response_mode: 'streaming',
-    conversation_id: '',
     query,
-    inputs: {},
-    parent_message_id: null
+    inputs: {}
   };
-  return fetchApi('/console/api/installed-apps/' + APP_ID + '/chat-messages', {
+  return fetchApi('/go/api/apps/chat-messages', {
     method: 'POST', body: JSON.stringify(body), sse: true, signal
   });
 }
