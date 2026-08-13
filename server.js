@@ -56,10 +56,13 @@ let TOKEN = CFG.console_token;
 let curModel = Object.assign({}, CFG.model);
 const COMPLETION_PARAMS = CFG.completion_params || { temperature: 0.7, top_p: 1 };
 const FALLBACKS = Array.isArray(CFG.fallback_models) ? CFG.fallback_models : [];
+const UPSTREAM_CHAT_PATH = '/go/api/apps/chat-messages';
+const UPSTREAM_CHECK_INTERVAL_MS = 10 * 60 * 1000;
 
 // ---------- 运行统计（供监控面板）----------
 const DASHBOARD_PATH = path.join(__dirname, 'dashboard.html');
 const STATS = { startedAt: Date.now(), requests: 0, errors: 0, chars: 0, byModel: {}, recent: [], pointsSeries: [] };
+let upstreamChatContract = { state: 'unknown', endpoint: UPSTREAM_CHAT_PATH, checkedAt: null, httpStatus: null, detail: '尚未检测' };
 
 function recordChat(model, ok, chars) {
   STATS.chars += chars || 0;
@@ -94,7 +97,7 @@ async function buildStats() {
   const latestPoints = STATS.pointsSeries.length ? STATS.pointsSeries[STATS.pointsSeries.length - 1].points : null;
   return {
     now: Date.now(),
-    service: { status: 'ok', uptimeSec: Math.floor((Date.now() - STATS.startedAt) / 1000), port: PORT, activeDomain: activeBase, domains: DOMAINS, appId: APP_ID, localKeyEnabled: !!LOCAL_KEY },
+    service: { status: 'ok', uptimeSec: Math.floor((Date.now() - STATS.startedAt) / 1000), port: PORT, activeDomain: activeBase, domains: DOMAINS, appId: APP_ID, localKeyEnabled: !!LOCAL_KEY, upstreamChat: upstreamChatContract },
     token: { daysLeft: info.daysLeft, expired: !!info.expired, expTs: info.exp, autoLogin: AUTO_LOGIN && !!EMAIL && !!PASSWORD },
     account: { points: latestPoints, email: EMAIL || null },
     model: { current: curModel.provider + '/' + curModel.name },
@@ -227,6 +230,34 @@ async function fetchApi(pathname, opts = {}) {
     } catch (e) { lastErr = (e && e.message || String(e)) + ' @ ' + base; continue; }
   }
   throw new Error('所有域名均不可用: ' + lastErr);
+}
+
+// 用必定失败且不触发模型调用的空 app_id 探测路由是否仍存在，不消耗积分。
+async function checkUpstreamChatContract() {
+  const previous = upstreamChatContract.state;
+  let next;
+  try {
+    const r = await fetchApi(UPSTREAM_CHAT_PATH, {
+      method: 'POST',
+      body: JSON.stringify({ app_id: '', response_mode: 'streaming', query: '', inputs: {} })
+    });
+    const sample = (await r.text()).slice(0, 300);
+    const missing = [404, 405, 410].includes(r.status) || /\b404\b|not found|route not found/i.test(sample);
+    const state = missing ? 'changed' : ([200, 400, 422].includes(r.status) ? 'ok' : 'error');
+    next = {
+      state, endpoint: UPSTREAM_CHAT_PATH, checkedAt: Date.now(), httpStatus: r.status,
+      detail: missing ? '路由不存在或请求方式已变更' : (state === 'ok' ? '路由存在，参数校验正常' : '上游返回非预期状态')
+    };
+  } catch (e) {
+    next = { state: 'error', endpoint: UPSTREAM_CHAT_PATH, checkedAt: Date.now(), httpStatus: null, detail: e.message };
+  }
+  upstreamChatContract = next;
+  if (next.state !== previous) {
+    const label = next.state === 'ok' ? '正常' : (next.state === 'changed' ? '疑似已变更' : '检测失败');
+    const level = next.state === 'ok' ? 'info' : (next.state === 'changed' ? 'error' : 'warn');
+    log(level, `上游聊天接口检测: ${label} (${next.endpoint}${next.httpStatus ? ', HTTP ' + next.httpStatus : ''})`);
+  }
+  return next;
 }
 
 // 用邮箱密码登录换取新 token，并写回 config.json
@@ -368,7 +399,7 @@ async function upstreamChat(query, { signal } = {}) {
     query,
     inputs: {}
   };
-  return fetchApi('/go/api/apps/chat-messages', {
+  return fetchApi(UPSTREAM_CHAT_PATH, {
     method: 'POST', body: JSON.stringify(body), sse: true, signal
   });
 }
@@ -394,7 +425,16 @@ async function* chatStream(query, requestedModel) {
     let resp;
     try { resp = await upstreamChat(query); }
     catch (e) { lastErr = 'fetch failed: ' + e.message; log('warn', `模型 ${m.provider}/${m.name} 连接失败: ${e.message}`); continue; }
-    if (!resp.ok || !resp.body) { lastErr = 'HTTP ' + resp.status; log('warn', `模型 ${m.provider}/${m.name} 返回 HTTP ${resp.status}`); continue; }
+    if (!resp.ok || !resp.body) {
+      if ([404, 405, 410].includes(resp.status)) {
+        try { if (resp.body) await resp.body.cancel(); } catch (e) {}
+        await checkUpstreamChatContract();
+        lastErr = `上游聊天接口返回 HTTP ${resp.status}，接口可能已变更: ${UPSTREAM_CHAT_PATH}`;
+        log('error', lastErr);
+        break;
+      }
+      lastErr = 'HTTP ' + resp.status; log('warn', `模型 ${m.provider}/${m.name} 返回 HTTP ${resp.status}`); continue;
+    }
 
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
@@ -503,7 +543,7 @@ const server = http.createServer(async (req, res) => {
     return serveDashboard(res);
   }
   if (p === '/health' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, service: 'aiaha-proxy', model: curModel, app_id: APP_ID });
+    return sendJson(res, 200, { ok: true, service: 'aiaha-proxy', model: curModel, app_id: APP_ID, upstream_chat: upstreamChatContract });
   }
   // 监控面板聚合数据
   if (p === '/api/stats' && req.method === 'GET') {
@@ -656,6 +696,8 @@ const server = http.createServer(async (req, res) => {
       log('warn', '⚠️  console_token 已过期，且未配置 email/password；请手动刷新或填写账号密码以自动续期');
     }
   }
+  await checkUpstreamChatContract();
+  setInterval(checkUpstreamChatContract, UPSTREAM_CHECK_INTERVAL_MS);
   if (CFG.set_model_on_start) {
     const ok = await setUpstreamModel(curModel);
     log('info', `启动时设置默认模型 ${curModel.provider}/${curModel.name}: ${ok ? '成功' : '失败'}`);
@@ -674,6 +716,7 @@ const server = http.createServer(async (req, res) => {
     console.log('  OpenAI 兼容地址:  http://127.0.0.1:' + PORT + '/v1');
     console.log('  本地 API Key:     ' + (LOCAL_KEY || '(无，未启用)'));
     console.log('  默认模型:         ' + curModel.provider + '/' + curModel.name);
+    console.log('  上游聊天接口:     ' + (upstreamChatContract.state === 'ok' ? '正常 ✅' : (upstreamChatContract.state === 'changed' ? '疑似已变更 ❌' : '检测失败 ⚠️')));
     console.log('  可用模型:         ' + ml.length + ' 个（在 SillyTavern 模型下拉框选择即可切换）');
     console.log('');
     console.log('  SillyTavern 填法: Chat Completion -> Custom (OpenAI-compatible)');

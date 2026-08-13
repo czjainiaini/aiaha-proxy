@@ -354,7 +354,9 @@ function renderRecent(list,tr){
   el('recent').innerHTML = list.length?list.map(r=>'<div class="item"><span class="rdot '+(r.ok?'ok':'err')+'"></span><span class="m"><b>'+r.model+'</b></span><span class="meta">'+r.chars+' 字 · '+rel(r.t)+'</span></div>').join(''):'<div class="empty">还没有对话请求</div>';
 }
 function renderSvc(d){
-  const s=d.service; const rows=[['服务状态',s.status==='ok'?'🟢 正常':'🔴 异常'],['当前模型',d.model.current],['活动域名',s.activeDomain],['备用镜像',(s.domains||[]).filter(x=>x!==s.activeDomain).join(' 、 ')||'无'],['空白App',s.appId],['监听',('127.0.0.1:'+s.port)],['本地密钥',s.localKeyEnabled?'已启用':'未启用(本机直连)'],['登录账号',d.account.email||'未配置'],['自动续期',d.token.autoLogin?'✅ 已开启':'❌ 未开启'],['模型平均成功率',d.models.avgSuccess!=null?d.models.avgSuccess+'%':'--']];
+  const s=d.service, u=s.upstreamChat||{state:'unknown'};
+  const ul=u.state==='ok'?'✅ 正常':(u.state==='changed'?'❌ 疑似已变更':'⚠️ 检测失败');
+  const rows=[['服务状态',s.status==='ok'?'🟢 正常':'🔴 异常'],['上游聊天接口',ul+(u.httpStatus?' · HTTP '+u.httpStatus:'')],['当前模型',d.model.current],['活动域名',s.activeDomain],['备用镜像',(s.domains||[]).filter(x=>x!==s.activeDomain).join(' 、 ')||'无'],['空白App',s.appId],['监听',('127.0.0.1:'+s.port)],['本地密钥',s.localKeyEnabled?'已启用':'未启用(本机直连)'],['登录账号',d.account.email||'未配置'],['自动续期',d.token.autoLogin?'✅ 已开启':'❌ 未开启'],['模型平均成功率',d.models.avgSuccess!=null?d.models.avgSuccess+'%':'--']];
   el('svcInfo').innerHTML = rows.map(r=>'<div class="r"><span class="k">'+r[0]+'</span><span class="v">'+r[1]+'</span></div>').join('');
 }
 el('search').addEventListener('input',e=>{ term=e.target.value.trim().toLowerCase(); renderModels(); });
